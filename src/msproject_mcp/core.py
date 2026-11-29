@@ -50,9 +50,40 @@ from .util import (
     parse_duration,
 )
 
-_LINK_RE = re.compile(
-    r"(\d+)\s*(FS|SS|FF|SF)?\s*([+-]?\s*\d+(?:\.\d+)?\s*[a-zA-Z]+)?", re.IGNORECASE
+# Project localizes the link-type codes in the Predecessors string: an English
+# install uses FS/SS/FF/SF, a Spanish one uses FC/CC/FF/CF. We always speak the
+# English codes over the API and translate only when talking to the application.
+_LINK_TYPE_EN_TO_LOCAL = {"FS": "FC", "SS": "CC", "FF": "FF", "SF": "CF"}
+_LINK_TYPE_LOCAL_TO_EN = {"FC": "FS", "CC": "SS", "FF": "FF", "CF": "SF"}
+_LINK_LAG_WORDS = (
+    ("semanas", "w"),
+    ("semana", "w"),
+    ("minutos", "m"),
+    ("minuto", "m"),
+    ("meses", "mo"),
+    ("días", "d"),
+    ("días", "d"),
+    ("día", "d"),
+    ("dias", "d"),
+    ("dia", "d"),
+    ("horas", "h"),
+    ("hora", "h"),
+    ("mes", "mo"),
 )
+
+_LINK_RE = re.compile(
+    r"(\d+)\s*(FS|FC|SS|CC|SF|CF|FF)?\s*([+-]?\s*\d+(?:\.\d+)?\s*[^\s,]+)?", re.IGNORECASE
+)
+
+
+def _normalize_lag_text(text: str) -> str:
+    """Turn a localized lag such as '+2 días' into the API form '+2d'."""
+    compact = text.replace(" ", "")
+    lowered = compact.lower()
+    for word, code in _LINK_LAG_WORDS:
+        if lowered.endswith(word):
+            return compact[: -len(word)] + code
+    return compact
 _SAVE_FORMATS = {"mpp": 0, "mpt": 11}
 _WEEKDAYS = {
     "sunday": 1,
@@ -139,8 +170,10 @@ def _parse_links(text: Any) -> list[dict[str, Any]]:
         links.append(
             {
                 "task_id": int(match.group(1)),
-                "type": (match.group(2) or "FS").upper(),
-                "lag": (match.group(3) or "").replace(" ", "") or "0d",
+                "type": _LINK_TYPE_LOCAL_TO_EN.get(
+                    (match.group(2) or "FS").upper(), (match.group(2) or "FS").upper()
+                ),
+                "lag": _normalize_lag_text(match.group(3) or "") or "0d",
             }
         )
     return links
@@ -1041,9 +1074,11 @@ class MSProjectClient:
             mpd = self._minutes_per_day(proj)
 
             parts: list[str] = []
+            local_parts: list[str] = []
             if not replace:
                 existing = str(_safe(lambda: task.Predecessors, "") or "")
                 parts = [part.strip() for part in existing.split(",") if part.strip()]
+                local_parts = list(parts)
 
             resolved = []
             for link in links:
@@ -1064,6 +1099,9 @@ class MSProjectClient:
                     )
                 lag = _format_lag(link.get("lag"), mpd)
                 parts.append(f"{predecessor.ID}{link_type}{lag}")
+                local_parts.append(
+                    f"{predecessor.ID}{_LINK_TYPE_EN_TO_LOCAL.get(link_type, link_type)}{lag}"
+                )
                 resolved.append(
                     {
                         "predecessor_id": _safe(lambda: int(predecessor.UniqueID)),
@@ -1073,7 +1111,12 @@ class MSProjectClient:
                 )
 
             with _quiet(app):
-                task.Predecessors = ",".join(parts)
+                try:
+                    task.Predecessors = ",".join(parts)
+                except Exception:
+                    # Non-English installs reject the English link codes (e.g. "1FS"
+                    # on a Spanish Project, which expects "1FC").
+                    task.Predecessors = ",".join(local_parts)
                 _safe(lambda: app.CalculateProject())
 
             return {
